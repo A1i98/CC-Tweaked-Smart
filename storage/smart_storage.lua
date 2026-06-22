@@ -217,6 +217,46 @@ local function resolveRuleDestination(itemName)
   return getOverflowChestName(), nil
 end
 
+local function getChestCategoryHint(invName)
+  local label = string.lower((getAlias(invName) or invName or ""))
+  local hints = {
+    ore = {"ore", "ores", "metal", "raw"},
+    ingot = {"ingot", "ingots", "metal", "smelt"},
+    nugget = {"nugget", "nuggets"},
+    gem = {"gem", "gems", "diamond", "lapis", "emerald", "redstone"},
+    stone = {"stone", "cobble", "deepslate", "rock"},
+    wood = {"wood", "log", "plank", "tree"},
+    fuel = {"fuel", "coal", "charcoal", "lava"},
+    crop = {"crop", "farm", "seed", "food"},
+    mob_drop = {"mob", "drop", "loot"},
+    block = {"block", "build", "material"},
+    misc = {"misc", "junk", "other", "store"},
+  }
+
+  for category, patterns in pairs(hints) do
+    for _, pattern in ipairs(patterns) do
+      if string.find(label, pattern, 1, true) then
+        return category
+      end
+    end
+  end
+
+  return nil
+end
+
+local function buildCategoryDestinations()
+  local destinations = {}
+  for _, inv in ipairs(state.inventories) do
+    if getRole(inv.name) ~= "input" then
+      local hint = getChestCategoryHint(inv.name)
+      if hint and not destinations[hint] then
+        destinations[hint] = inv.name
+      end
+    end
+  end
+  return destinations
+end
+
 local function nowClock()
   return os.clock and os.clock() or 0
 end
@@ -569,7 +609,8 @@ local function drawDashboardPage(target, w, h)
   drawButton(target, 10, 6, 8, "Chests", "page_inventories", nil, {bg = colors.orange, fg = colors.black})
   drawButton(target, 19, 6, 10, "Refresh", "refresh", nil, {bg = colors.lime, fg = colors.black})
   drawButton(target, 30, 6, 8, "Dump", "page_dump", nil, {bg = colors.red, fg = colors.white})
-  drawButton(target, 39, 6, 8, "Auto", "autosort_inputs", nil, {bg = colors.purple, fg = colors.white})
+  drawButton(target, 39, 6, 8, "Sort", "autosort_inputs", nil, {bg = colors.purple, fg = colors.white})
+  drawButton(target, 48, 6, 8, "Rules", "show_sort_help", nil, {bg = colors.blue, fg = colors.white})
 
   local line = 8
   fillLine(target, line, w, colors.black, colors.lightBlue, " Top Items")
@@ -933,6 +974,38 @@ local function moveItemByName(itemName, destinationName, requestedAmount)
   }
 end
 
+local function executeMovePlan(plan)
+  local movedTotal = 0
+  local failures = {}
+
+  for _, step in ipairs(plan) do
+    local sourceList, listErr = safePeripheralCall(step.sourceName, "list")
+    if not sourceList then
+      table.insert(failures, listErr or ("Cannot read " .. step.sourceName))
+    else
+      local current = sourceList[step.slot]
+      if current and current.name == step.itemName then
+        local moveCount = math.min(step.count, current.count)
+        if moveCount > 0 then
+          local moved, moveErr = safePeripheralCall(step.sourceName, "pushItems", step.destinationName, step.slot, moveCount)
+          if moved then
+            movedTotal = movedTotal + moved
+            if moved < moveCount then
+              table.insert(failures, "Partial move from " .. step.sourceName .. " slot " .. step.slot)
+            end
+          else
+            table.insert(failures, moveErr or ("Move failed from " .. step.sourceName))
+          end
+        end
+      else
+        table.insert(failures, "Item changed in " .. step.sourceName .. " slot " .. step.slot)
+      end
+    end
+  end
+
+  return movedTotal, failures
+end
+
 local function requestItemByName(itemName, requestedAmount)
   local outputName = getOutputChestName()
   if not outputName then
@@ -1020,6 +1093,80 @@ local function autoSortInputs()
   return true, {moved = totalMoved, failures = failures}
 end
 
+local function consolidateAllItems()
+  refreshState(true)
+
+  local categoryDestinations = buildCategoryDestinations()
+  local plan = {}
+
+  for _, item in ipairs(state.items) do
+    local destinationName = nil
+    local ruleDestination, matchedRule = resolveRuleDestination(item.name)
+
+    if matchedRule then
+      destinationName = ruleDestination
+    else
+      local categories = classifyItemName(item.name)
+      for _, category in ipairs(categories) do
+        if categoryDestinations[category] then
+          destinationName = categoryDestinations[category]
+          break
+        end
+      end
+    end
+
+    if not destinationName then
+      local maxCount = -1
+      for _, loc in ipairs(item.locations) do
+        if loc.count > maxCount then
+          maxCount = loc.count
+          destinationName = loc.chestName
+        end
+      end
+    end
+
+    if destinationName then
+      for _, loc in ipairs(item.locations) do
+        if loc.chestName ~= destinationName then
+          table.insert(plan, {
+            sourceName = loc.chestName,
+            destinationName = destinationName,
+            slot = loc.slot,
+            count = loc.count,
+            itemName = item.name,
+          })
+        end
+      end
+    end
+  end
+
+  local movedTotal, failures = executeMovePlan(plan)
+
+  refreshState(true)
+  if movedTotal > 0 then
+    setStatus("Sorted " .. movedTotal .. " items")
+  else
+    setStatus("Sort completed. No moves were needed.")
+  end
+  if #failures > 0 then
+    addWarning(table.concat(failures, " | "))
+  end
+
+  return true, {moved = movedTotal, failures = failures, planned = #plan}
+end
+
+local function smartAutoSort()
+  refreshState(true)
+  local inputNames = getInputChestNames()
+  local hasRules = state.config and #state.config.sortRules > 0
+
+  if #inputNames > 0 and hasRules then
+    return autoSortInputs()
+  end
+
+  return consolidateAllItems()
+end
+
 local function handleAction(zone)
   local id = zone.id
 
@@ -1037,7 +1184,7 @@ local function handleAction(zone)
     state.ui.page = "move"
     state.ui.actionMode = "move"
   elseif id == "autosort_inputs" then
-    local ok, err = autoSortInputs()
+    local ok, err = smartAutoSort()
     if not ok then
       setStatus(err)
     end
@@ -1103,6 +1250,12 @@ local function handleAction(zone)
   elseif id == "prompt_search" then
     state.ui.keyboardQuery = state.ui.searchQuery or ""
     state.ui.page = "search"
+  elseif id == "show_sort_help" then
+    if state.config and #state.config.sortRules > 0 then
+      setStatus("Sort: rules+input chests if configured, otherwise consolidate all items.")
+    else
+      setStatus("Sort: consolidate all matching items. Add roles/rules in terminal config for advanced auto-sort.")
+    end
   elseif id == "clear_search" then
     state.ui.searchQuery = ""
     state.ui.itemPage = 1
@@ -1512,8 +1665,9 @@ local function terminalAutoSort()
   refreshState(true)
   print("=== Auto Sort ===")
   print("")
-  print("1) Sort one chest by rules")
-  print("2) Sort all input chests")
+  print("1) Sort now (consolidate all items)")
+  print("2) Sort one chest by rules")
+  print("3) Sort all input chests")
   print("0) Back")
   print("")
   write("> ")
@@ -1521,6 +1675,18 @@ local function terminalAutoSort()
   if input == "0" then
     return
   elseif input == "1" then
+    local ok, resultOrErr = consolidateAllItems()
+    clearTerm()
+    if ok then
+      print("Sort complete.")
+      print("Moved: " .. tostring(resultOrErr.moved))
+    else
+      print("Sort failed: " .. tostring(resultOrErr))
+    end
+    print("")
+    print("Press Enter...")
+    read()
+  elseif input == "2" then
     clearTerm()
     print("Select source chest:")
     for index, inv in ipairs(state.inventories) do
@@ -1543,7 +1709,7 @@ local function terminalAutoSort()
     print("")
     print("Press Enter...")
     read()
-  elseif input == "2" then
+  elseif input == "3" then
     local ok, resultOrErr = autoSortInputs()
     clearTerm()
     if ok then
